@@ -1,0 +1,6 @@
+interface:
+  display_name: "Blender × DaVinci Resolve Free"
+  short_description: "Blender and Resolve Free cinematic pipeline"
+  default_prompt: "使用 $blender-davinci-cinema 配置 Blender EXR 分轨、达芬奇免费版调色与 10-bit 成片交付。"
+policy:
+  allow_implicit_invocation: true
