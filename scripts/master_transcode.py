@@ -1,16 +1,19 @@
-"""Encode and verify a tagged SDR BT.709 master for MP4 delivery."""
+"""Encode and verify a tagged SDR BT.709 master for MP4 delivery, with optional cinema subtitles and loudness QC."""
 
 import argparse
 from fractions import Fraction
 import json
 from pathlib import Path
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import tempfile
 import sys
 
+
+DEFAULT_WINDOWS_FFMPEG_DIR = Path(r"D:\Program Files (x86)\FFmpeg\bin")
 
 PROFILES = {
     "hevc10": ("libx265", "hevc", "hvc1", "yuv420p10le", "slow", 18),
@@ -19,6 +22,18 @@ PROFILES = {
 }
 COLOR = {"color_primaries": "bt709", "color_transfer": "bt709", "color_space": "bt709"}
 UNKNOWN = {None, "unknown", "unspecified", "reserved"}
+
+
+def resolve_executable(executable):
+    found = shutil.which(executable)
+    if found:
+        return found
+    if os.name == "nt" and executable in {"ffmpeg", "ffprobe", "ffmpeg.exe", "ffprobe.exe"}:
+        stem = executable[:-4] if executable.endswith(".exe") else executable
+        candidate = DEFAULT_WINDOWS_FFMPEG_DIR / f"{stem}.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 def parse_args():
@@ -33,6 +48,13 @@ def parse_args():
     parser.add_argument("--confirm-bt709", action="store_true", help="Confirm missing BT.709 tags from the master settings.")
     parser.add_argument("--input-range", choices=("tv", "pc"), help="Confirm limited or full range when the master is untagged.")
     parser.add_argument("--audio-track", type=int, help="Zero-based audio stream index for a master with multiple mixes.")
+    parser.add_argument("--subtitles", type=Path, help="Optional .srt subtitle file to burn in or mux as mov_text.")
+    parser.add_argument("--subtitle-mode", choices=("burn", "soft"), default="burn",
+                        help="Burn cinema typography into video frames or mux a switchable mov_text stream.")
+    parser.add_argument("--subtitle-font", default="Microsoft YaHei",
+                        help="Primary CJK subtitle font when --subtitle-mode burn is used.")
+    parser.add_argument("--check-loudness", action="store_true",
+                        help="Run EBU R128 loudness and true-peak measurement on the encoded MP4.")
     parser.add_argument("--dry-run", action="store_true", help="Probe input and print the planned encode command.")
     args = parser.parse_args()
     max_crf = 63 if args.profile == "av1" else 51
@@ -50,9 +72,10 @@ def probe(ffprobe, path):
     video = [stream for stream in streams if stream["codec_type"] == "video"
              and not stream.get("disposition", {}).get("attached_pic")]
     audio = [stream for stream in streams if stream["codec_type"] == "audio"]
+    subs = [stream for stream in streams if stream["codec_type"] == "subtitle"]
     if len(video) != 1:
         raise ValueError(f"Expected one video stream in {path.name}, found {len(video)}.")
-    return video[0], audio
+    return video[0], audio, subs
 
 
 def frame_rate(stream):
@@ -96,7 +119,12 @@ def check_master(args, video, audio):
     return tagged_range, selected
 
 
-def build_command(args, video, audio, input_range, destination):
+def escape_subtitles_filter_path(path: Path) -> str:
+    raw = str(path.resolve()).replace("\\", "/")
+    return raw.replace(":", "\\:").replace("'", "\\'")
+
+
+def build_command(args, video, audio, input_range, destination, staged_srt=None):
     encoder, _, tag, pixel_format, preset, crf = PROFILES[args.profile]
     if args.profile == "av1":
         available = subprocess.run(
@@ -109,14 +137,30 @@ def build_command(args, video, audio, input_range, destination):
         if encoder is None:
             raise ValueError("AV1 requires an FFmpeg build with libsvtav1 or libaom-av1.")
     speed_option = "-cpu-used" if encoder == "libaom-av1" else "-preset"
-    # Carry the verified SDR interpretation onto the frames passed to the encoder.
-    video_filter = (f"scale=in_range={input_range}:out_range=tv,"
-                    "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709")
+
+    filters = [
+        f"scale=in_range={input_range}:out_range=tv",
+        "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+    ]
+    if staged_srt is not None and args.subtitle_mode == "burn":
+        escaped_srt = escape_subtitles_filter_path(staged_srt)
+        style = (
+            f"FontName={args.subtitle_font},FontSize=16,PrimaryColour=&H00F5F5F5,"
+            "OutlineColour=&H40000000,BackColour=&H30000000,BorderStyle=1,"
+            "Outline=1.3,Shadow=0.7,MarginV=26,Alignment=2"
+        )
+        filters.append(f"subtitles='{escaped_srt}':force_style='{style}'")
+
     command = [
         args.ffmpeg, "-hide_banner", "-nostdin", "-n", "-i", str(args.input),
+    ]
+    if staged_srt is not None and args.subtitle_mode == "soft":
+        command += ["-i", str(staged_srt)]
+
+    command += [
         "-map", f"0:{video['index']}", "-c:v", encoder, "-tag:v", tag,
         speed_option, args.preset or preset, "-crf", str(crf if args.crf is None else args.crf),
-        "-vf", video_filter, "-pix_fmt", pixel_format,
+        "-vf", ",".join(filters), "-pix_fmt", pixel_format,
         "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
         "-color_range", "tv", "-fps_mode", "passthrough", "-movflags", "+faststart+write_colr",
     ]
@@ -126,11 +170,26 @@ def build_command(args, video, audio, input_range, destination):
         command += ["-b:v", "0"]
     if audio:
         command += ["-map", f"0:{audio['index']}", "-c:a", "aac", "-b:a", "256k", "-ar", "48000"]
+    if staged_srt is not None and args.subtitle_mode == "soft":
+        command += ["-map", "1:0", "-c:s", "mov_text", "-metadata:s:s:0", "language=zho"]
     return command + [str(destination)]
 
 
+def measure_loudness(ffmpeg, path):
+    res = subprocess.run(
+        [ffmpeg, "-hide_banner", "-nostdin", "-i", str(path), "-af", "ebur128=peak=true", "-f", "null", "-"],
+        capture_output=True, encoding="utf-8", errors="replace", check=True,
+    )
+    i_vals = re.findall(r"I:\s*([+-]?[0-9.]+)\s*LUFS", res.stderr)
+    tp_vals = re.findall(r"Peak:\s*([+-]?[0-9.]+)\s*dBFS", res.stderr)
+    return {
+        "loudness_lufs": float(i_vals[-1]) if i_vals else None,
+        "true_peak_dbtp": float(tp_vals[-1]) if tp_vals else None,
+    }
+
+
 def verify(args, destination, master, audio_input):
-    video, audio = probe(args.ffprobe, destination)
+    video, audio, subs = probe(args.ffprobe, destination)
     _, codec, tag, pixel_format, _, _ = PROFILES[args.profile]
     expected = {
         **COLOR, "codec_name": codec, "codec_tag_string": tag, "pix_fmt": pixel_format,
@@ -149,41 +208,61 @@ def verify(args, destination, master, audio_input):
         "aac", "48000", audio_input.get("channels")
     ):
         raise ValueError("Output audio codec, sample rate or channel count differs from expected.")
-    return {**expected, "frame_rate": str(frame_rate(video)), "frame_count": video.get("nb_frames"),
-            "audio_channels": audio[0].get("channels") if audio else 0}
+    if args.subtitles and args.subtitle_mode == "soft" and len(subs) != 1:
+        raise ValueError("Expected one mov_text subtitle stream in output MP4.")
+    report = {
+        **expected,
+        "frame_rate": str(frame_rate(video)),
+        "frame_count": video.get("nb_frames"),
+        "audio_channels": audio[0].get("channels") if audio else 0,
+        "subtitle_mode": args.subtitle_mode if args.subtitles else "none",
+    }
+    if args.check_loudness and audio:
+        report.update(measure_loudness(args.ffmpeg, destination))
+    return report
 
 
 def publish_file(encoded, destination):
     if os.name == "nt":
-        # Windows rename in the same volume fails if the destination already exists.
         encoded.rename(destination)
     else:
-        # A same-filesystem hard link publishes atomically without replacing an existing file.
         os.link(encoded, destination)
 
 
 def main():
     args = parse_args()
     args.input = args.input.resolve(strict=True)
-    # Resolve the parent only, so an existing output symlink cannot be followed.
+    if args.subtitles is not None:
+        args.subtitles = args.subtitles.resolve(strict=True)
     args.output = args.output.parent.resolve() / args.output.name
     if not args.input.is_file() or args.output.suffix.lower() != ".mp4":
         raise ValueError("Provide a master file and a .mp4 destination.")
     if args.output.exists() or args.output.is_symlink():
         raise ValueError("Output already exists. Choose a new file name.")
-    for executable in (args.ffmpeg, args.ffprobe):
-        if not shutil.which(executable):
-            raise ValueError(f"Cannot find {executable!r}. Supply its path or add it to PATH.")
-    video, audio = probe(args.ffprobe, args.input)
+    resolved_ffmpeg = resolve_executable(args.ffmpeg)
+    resolved_ffprobe = resolve_executable(args.ffprobe)
+    if not resolved_ffmpeg:
+        raise ValueError(f"Cannot find {args.ffmpeg!r}. Supply its path or add it to PATH.")
+    if not resolved_ffprobe:
+        raise ValueError(f"Cannot find {args.ffprobe!r}. Supply its path or add it to PATH.")
+    args.ffmpeg, args.ffprobe = resolved_ffmpeg, resolved_ffprobe
+
+    video, audio, _ = probe(args.ffprobe, args.input)
     input_range, selected = check_master(args, video, audio)
     if args.dry_run:
-        command = build_command(args, video, selected, input_range, args.output)
+        command = build_command(args, video, selected, input_range, args.output, args.subtitles)
         print(subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command))
         return
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".cinema-", dir=args.output.parent) as staging:
-        candidate = Path(staging) / "encode.mp4"
-        subprocess.run(build_command(args, video, selected, input_range, candidate), check=True)
+        staging_dir = Path(staging)
+        staged_srt = None
+        if args.subtitles is not None:
+            # Stage SRT into an ASCII filename inside staging dir to avoid Windows filter path escaping edge cases
+            staged_srt = staging_dir / "subs.srt"
+            shutil.copy2(args.subtitles, staged_srt)
+        candidate = staging_dir / "encode.mp4"
+        subprocess.run(build_command(args, video, selected, input_range, candidate, staged_srt), check=True)
         report = verify(args, candidate, video, selected)
         publish_file(candidate, args.output)
     print(json.dumps({"output": str(args.output), **report}, ensure_ascii=False))

@@ -2,27 +2,27 @@
 
 ## 路径 A：ACEScg EXR
 
-1. 新 Blender 文件在 Color Management 中选 ACEScg 文件工作空间，预览可用 ACES 2.0。检查粗糙度、法线等数据贴图仍使用 Non-Color。已有工程转换工作空间时先另存并复核灯光、纹理和材质。
-2. Beauty 导单层线性 ACEScg EXR。调色前在 Resolve 的 ACEScct 项目中选择当前版本提供的 ACES 2.0，并对 Beauty 指定 ACEScg 输入变换，输出选交付所需的 Rec.709。对其他摄像机素材逐条指定正确输入。
-3. 用同帧灰阶和高光比较。显示设备、预览曝光、Look、输出变换或监看模式不同，两个界面可能呈现不同结果。以目标监视器与已知参考为准。
+1. 新 Blender 文件在 Color Management 中选 ACEScg 文件工作空间，预览可用 ACES 2.0。检查粗糙度、法线、置换等数据贴图仍使用 `Non-Color`。已有工程转换工作空间时先另存并复核灯光、纹理和材质。
+2. Beauty 导单层线性 ACEScg EXR（16-bit half float ZIP）。调色前在 Resolve 的 ACEScct 项目中选择当前版本提供的 ACES 2.0，并对 Beauty 指定 ACEScg 输入变换，输出选交付所需的 Rec.709。对其他实拍或图形素材逐条指定正确输入色域。
+3. 用同帧灰阶和高光比较。显示设备、预览曝光、Look、输出变换或监看模式不同，两个界面可能呈现不同结果。以目标参考监看为准，**全链路只做一次面向目标显示的变换**。
 
-## 路径 B：Linear Rec.709 EXR
+## 路径 B：Linear Rec.709 EXR（默认通用电影路径）
 
-1. Blender 文件保持 Linear Rec.709，AgX 作为预览。EXR 保持线性。
-2. 在 Resolve 用 DaVinci YRGB 手工管理。首节点 CST 输入 Rec.709 / Linear，输出 DaVinci Wide Gamut / DaVinci Intermediate。入场转换关闭 Tone Mapping 和 Forward OOTF（若显示该选项），保留原始高光范围。
-3. 在中段调色。末端选一条显示路径：
-   - **标准 SDR**：DWG/Intermediate → Rec.709/Gamma 2.4，从 Luminance Mapping 开始并检查高光滚降和饱和度。
-   - **Kodak 2383**：向 Resolve 内置 Rec709 Kodak 2383 D65 LUT 供给其规定的 Cineon Film Log 输入。用 CST 搭桥并检查动态范围。LUT 已完成目标显示映射。
-   - **AgX 匹配**：CST 从 DWG/Intermediate 回到 Rec.709/Linear，关闭 Tone Mapping。若当前 Resolve 的 OCIO 工具能读入 Blender 完整配置和相对资源，用 OCIO Display 选择相同 Display、AgX View 和 Look。用灰阶与高光确认匹配。配置解析失败时用标准 SDR 路径。
+1. Blender 文件保持 `Linear Rec.709`，`AgX` 作为视口预览（高对比场景预览可选 `AgX - Medium High Contrast`，注意 EXR 写入的仍是未烘焙 View Transform 的原始线性场景光）。
+2. 在 Resolve 用 `DaVinci YRGB` 手工节点管理：
+   - **首节点 CST（Input）**：输入 `Rec.709 / Linear`，输出 `DaVinci Wide Gamut / DaVinci Intermediate`。入场转换关闭 Tone Mapping 和 Forward OOTF（若显示该选项），完整保留超白高光。
+   - **中段节点**：在 DWG/Intermediate 大色域对数空间内完成一级曝光平衡、RGB ID Matte 分区造型、Mist 空气透视与光学质感（Halation / Bloom）。
+   - **末端节点（Output，三选一）**：
+     - **标准电影 SDR**：CST 从 `DWG/Intermediate` → `Rec.709 / Gamma 2.4`（或网页直发 `Rec.709-A` / `BT.709`），开启 `Luminance Mapping` 与 `Saturation Compression`，检查高光滚降。
+     - **Kodak 2383 胶片印片**：先用 CST 从 `DWG/Intermediate` 转至 `Cineon Film Log`（色彩空间 `Rec.709`），后接 Resolve 内置 `Rec709 Kodak 2383 D65` LUT。该 LUT 已包含目标显示映射，其后不再叠加输出 CST。
+     - **无头自动母版 / 预览一致性 LUT**：使用 `scripts/assemble_cinema_timeline.py` 生成的 `.cube` 3D LUT 时，脚本会先在线性 EXR 上执行电影 S 曲线高光滚降与 `bt709` 传递函数转换，再应用风格 LUT，确保无头直出母版与达芬奇时间线影调一致。
 
-在 macOS 比较 QuickTime、浏览器和 Resolve Viewer 时，分别记录项目输出变换、导出标签、系统显示模式和 Viewer 偏好。对参考监看按交付规格设 Rec.709/Gamma 2.4。针对 Apple 播放环境的变体需另做短样。修改容器标签只改变播放器如何解释像素。
+在 macOS / Windows 比较播放器、浏览器和 Resolve Viewer 时，分别记录项目输出变换、导出色彩标签（`1-1-1` / `bt709`）、系统显示配置和 Viewer 偏好。修改容器标签只改变播放器如何解释像素，不能替代色彩空间变换。
 
-## 已有合成树与旧版本
+## 已有合成树与多镜头批量交接
 
-复制镜头工程。保留已有主输出与 File Output 节点，检查它们原来写入哪里，然后增设分支：Render Layers 的 Mist → 32 位 ZIP EXR。启用 Object Cryptomatte，在 Blender 内分别提取三组对象，把三路 Matte 接入 Combine Color 的 RGB，输出单层 16 位 ZIP EXR。选择对应的 View Layer，并在分组标签中记住 R/G/B 对应对象。若用 16 位 PNG 交接，应使用 Raw 数据输出并以边缘样本验证没有应用显示曲线。
-
-Blender 5.x 使用 Compositing Node Group 和 Group Output。4.5 用其界面中的旧合成树和 File Output，不调用此技能的 5.x Python 助手。跨版本或遇自定义 OCIO 时，以可用的工作空间选项及渲染像素为准。
-
-验收时检查 Beauty 是否意外烘焙显示变换。对照景深或合成设计检查 Alpha 边缘、Mist 方向、RGB 遮罩黑白端点与运动边缘。明亮灰阶应能从 EXR 中保留超白；遮罩应按数值使用，绕过 Beauty 的输入 CST、创意 Look 和显示变换。
+- `scripts/setup_blender_cinema_pipeline.py` 默认保护已有合成树；若确认由标准电影分轨树接管，可传入 `--replace-compositor` 重建合成树，并支持 `--camera`、`--frame-start`、`--frame-end`、`--resolution` 按分镜脚本批量导出独立镜头目录（如 `renders/shot010/`、`renders/shot020/`）。
+- 手动合并已有合成树时：保留原主输出，从 `Render Layers` 引出 `Mist` → 32 位 ZIP EXR；启用 `Object Cryptomatte`，用三个 `Cryptomatte` 节点提取主体/中景/背景并汇入 `Combine Color` 的 R/G/B 通道，输出单层 16 位 ZIP EXR。
+- 验收时检查 Beauty 是否保留超白线性值（未被意外烘焙显示曲线），遮罩通道在达芬奇中必须绕过色彩变换按纯数据键值使用。
 
 来源：[Blender 5.0 色彩管理](https://developer.blender.org/docs/release_notes/5.0/color_management/) · [合成器迁移](https://developer.blender.org/docs/release_notes/5.0/migration/compositor_migration/) · [Blackmagic Resolve 20 调色指南](https://documents.blackmagicdesign.com/UserManuals/DaVinci-Resolve-20-Colorist-Guide.pdf)
